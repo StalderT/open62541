@@ -21,6 +21,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 #include "check.h"
@@ -135,6 +136,103 @@ START_TEST(checkServer_run) {
     ck_assert_int_eq(ret, UA_STATUSCODE_GOOD);
     ret = UA_Server_run(server, &running);
     ck_assert_int_eq(ret, UA_STATUSCODE_GOOD);
+} END_TEST
+
+/* Replaces opening and closing of connections in the TCP ConnectionManager. The
+ * connection IDs start at zero. This happens for example with lwIP, where zero
+ * is a valid socket. */
+typedef struct {
+    UA_DelayedCallback dc;
+    UA_ConnectionManager *cm;
+    UA_ConnectionManager_connectionCallback callback;
+    void *application;
+    void *context;
+    UA_Boolean closing;
+} ZeroIdConnection;
+
+static ZeroIdConnection zeroIdConns[2];
+static size_t zeroIdOpened;
+static size_t zeroIdClosed;
+
+static UA_StatusCode
+openZeroIdConnection(UA_ConnectionManager *cm, const UA_KeyValueMap *params,
+                     void *application, void *context,
+                     UA_ConnectionManager_connectionCallback connectionCallback) {
+    ck_assert_uint_lt(zeroIdOpened, 2);
+    uintptr_t id = zeroIdOpened++;
+    ZeroIdConnection *c = &zeroIdConns[id];
+    c->cm = cm;
+    c->callback = connectionCallback;
+    c->application = application;
+    c->context = context;
+    c->callback(cm, id, application, &c->context, UA_CONNECTIONSTATE_ESTABLISHED,
+                &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
+    return UA_STATUSCODE_GOOD;
+}
+
+static void
+finishCloseZeroIdConnection(void *application, void *context) {
+    ZeroIdConnection *c = (ZeroIdConnection*)context;
+    zeroIdClosed++;
+    c->callback(c->cm, (uintptr_t)(c - zeroIdConns), c->application, &c->context,
+                UA_CONNECTIONSTATE_CLOSING, &UA_KEYVALUEMAP_NULL, UA_BYTESTRING_NULL);
+}
+
+/* The last callback comes from the EventLoop, as in the real implementation */
+static UA_StatusCode
+closeZeroIdConnection(UA_ConnectionManager *cm, uintptr_t connectionId) {
+    ck_assert_uint_lt(connectionId, zeroIdOpened);
+    ZeroIdConnection *c = &zeroIdConns[connectionId];
+    ck_assert(!c->closing);
+    c->closing = true;
+    c->dc.callback = finishCloseZeroIdConnection;
+    c->dc.context = c;
+    UA_EventLoop *el = cm->eventSource.eventLoop;
+    el->addDelayedCallback(el, &c->dc);
+    return UA_STATUSCODE_GOOD;
+}
+
+START_TEST(shutdownListenSocketIdZero) {
+    memset(zeroIdConns, 0, sizeof(zeroIdConns));
+    zeroIdOpened = 0;
+    zeroIdClosed = 0;
+
+    UA_ServerConfig *config = UA_Server_getConfig(server);
+    UA_String tcp = UA_STRING("tcp");
+    size_t replaced = 0;
+    for(UA_EventSource *es = config->eventLoop->eventSources; es; es = es->next) {
+        if(es->eventSourceType != UA_EVENTSOURCETYPE_CONNECTIONMANAGER)
+            continue;
+        UA_ConnectionManager *cm = (UA_ConnectionManager*)es;
+        if(!UA_String_equal(&tcp, &cm->protocol))
+            continue;
+        cm->openConnection = openZeroIdConnection;
+        cm->closeConnection = closeZeroIdConnection;
+        replaced++;
+    }
+    ck_assert_uint_eq(replaced, 1);
+
+    /* Two listen sockets */
+    UA_String url = UA_STRING("opc.tcp://:4841");
+    UA_StatusCode res =
+        UA_Array_appendCopy((void**)&config->serverUrls, &config->serverUrlsSize,
+                            &url, &UA_TYPES[UA_TYPES_STRING]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(config->serverUrlsSize, 2);
+
+    res = UA_Server_run_startup(server);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(zeroIdOpened, 2);
+
+    /* The second socket must not reuse the slot of the first */
+    ck_assert_ptr_ne(zeroIdConns[0].context, NULL);
+    ck_assert_ptr_ne(zeroIdConns[1].context, NULL);
+    ck_assert_ptr_ne(zeroIdConns[0].context, zeroIdConns[1].context);
+
+    /* Does not return if a listen socket remains open */
+    res = UA_Server_run_shutdown(server);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(zeroIdClosed, 2);
 } END_TEST
 
 START_TEST(checkGetStatistics) {
@@ -859,6 +957,7 @@ int main(void) {
     tcase_add_test(tc_call, checkGetNamespaceByName);
     tcase_add_test(tc_call, checkGetNamespaceById);
     tcase_add_test(tc_call, checkServer_run);
+    tcase_add_test(tc_call, shutdownListenSocketIdZero);
 #ifdef UA_GENERATED_NAMESPACE_ZERO
     tcase_add_test(tc_call, shutdownCountdown);
 #endif

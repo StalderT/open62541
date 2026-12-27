@@ -780,10 +780,11 @@ serverNetworkCallbackLocked(UA_ConnectionManager *cm, uintptr_t connectionId,
             return;
         }
 
-        /* Find and use a free connection slot */
+        /* Find and use a free connection slot. Zero is a valid connectionId. So
+         * the state tells whether the slot is used. */
         bpm->serverConnectionsSize++;
         UA_ServerConnection *sc = bpm->serverConnections;
-        while(sc->connectionId != 0)
+        while(sc->state != UA_CONNECTIONSTATE_CLOSED)
             sc++;
         sc->state = state;
         sc->connectionId = connectionId;
@@ -1510,7 +1511,7 @@ UA_BinaryProtocolManager_stop(UA_ServerComponent *comp) {
     for(size_t i = 0; i < UA_MAXSERVERCONNECTIONS; i++) {
         UA_ServerConnection *sc = &bpm->serverConnections[i];
         UA_ConnectionManager *cm = sc->connectionManager;
-        if(sc->connectionId > 0)
+        if(sc->state != UA_CONNECTIONSTATE_CLOSED)
             cm->closeConnection(cm, sc->connectionId);
     }
 
